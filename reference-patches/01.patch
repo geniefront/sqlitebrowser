@@ -1,0 +1,295 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c33cdf013cbd454bba6a60ef8b391a05e33293d2..aba49e4f5ac101bdeb765b2899f64671612ebbf7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -251,6 +251,7 @@ target_sources(${PROJECT_NAME}
+     src/Settings.cpp
+     src/PreferencesDialog.cpp
+     src/SqlExecutionArea.cpp
++    src/QueryPlan.cpp
+     src/VacuumDialog.cpp
+     src/sqlitedb.cpp
+     src/sqlitetablemodel.cpp
+diff --git a/src/QueryPlan.cpp b/src/QueryPlan.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cb59f9bdb713cfc7fe4f143acbd634aa308c63a
+--- /dev/null
++++ b/src/QueryPlan.cpp
+@@ -0,0 +1,73 @@
++#include "QueryPlan.h"
++
++#include <sqlite3.h>
++#include <cctype>
++#include <memory>
++
++namespace
++{
++const char* skipTrivia(const char* text, bool semicolons = false)
++{
++    for(;;)
++    {
++        if(std::isspace(static_cast<unsigned char>(*text)) || (semicolons && *text == ';'))
++            ++text;
++        else if(text[0] == '-' && text[1] == '-')
++        {
++            while(*text && *text != '\n')
++                ++text;
++        } else if(text[0] == '/' && text[1] == '*') {
++            text += 2;
++            while(*text && !(text[0] == '*' && text[1] == '/'))
++                ++text;
++            if(*text)
++                text += 2;
++        } else
++            return text;
++    }
++}
++
++using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
++}
++
++queryplan::Result queryplan::inspect(sqlite3* db, const std::string& sql)
++{
++    if(!db || sql.find('\0') != std::string::npos)
++        return {{}, "Open a database and select a single SELECT query."};
++
++    const char* start = skipTrivia(sql.c_str());
++    std::string keyword;
++    for(const char* p = start; std::isalpha(static_cast<unsigned char>(*p)); ++p)
++        keyword += static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
++    if(keyword != "SELECT" && keyword != "WITH")
++        return {{}, "Select one read-only SELECT query."};
++
++    sqlite3_stmt* raw = nullptr;
++    const char* tail = nullptr;
++    const int prepareStatus = sqlite3_prepare_v2(db, start, -1, &raw, &tail);
++    Statement selected(raw, &sqlite3_finalize);
++    if(prepareStatus != SQLITE_OK || !selected)
++        return {{}, sqlite3_errmsg(db)};
++    if(*skipTrivia(tail, true) || !sqlite3_stmt_readonly(selected.get()))
++        return {{}, "Select one read-only SELECT query."};
++    selected.reset();
++
++    const std::string explain = std::string("EXPLAIN QUERY PLAN ") + start;
++    raw = nullptr;
++    const int explainStatus = sqlite3_prepare_v2(db, explain.c_str(), -1, &raw, nullptr);
++    Statement plan(raw, &sqlite3_finalize);
++    if(explainStatus != SQLITE_OK || !plan)
++        return {{}, sqlite3_errmsg(db)};
++
++    Result result;
++    int stepStatus;
++    while((stepStatus = sqlite3_step(plan.get())) == SQLITE_ROW)
++    {
++        const auto* detail = reinterpret_cast<const char*>(sqlite3_column_text(plan.get(), 3));
++        result.steps.push_back({sqlite3_column_int(plan.get(), 0),
++                                sqlite3_column_int(plan.get(), 1), detail ? detail : ""});
++    }
++    if(stepStatus != SQLITE_DONE)
++        return {{}, sqlite3_errmsg(db)};
++    return result;
++}
+diff --git a/src/QueryPlan.h b/src/QueryPlan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd898127b029acbb01532273539fedcf2db8aef8
+--- /dev/null
++++ b/src/QueryPlan.h
+@@ -0,0 +1,27 @@
++#ifndef QUERYPLAN_H
++#define QUERYPLAN_H
++
++#include <string>
++#include <vector>
++
++struct sqlite3;
++
++namespace queryplan
++{
++struct Step
++{
++    int id;
++    int parentId;
++    std::string detail;
++};
++
++struct Result
++{
++    std::vector<Step> steps;
++    std::string error;
++};
++
++Result inspect(sqlite3* db, const std::string& sql);
++}
++
++#endif
+diff --git a/src/SqlExecutionArea.cpp b/src/SqlExecutionArea.cpp
+index 3e3ceafc2cc078b7033e859b386129fb7e454837..35ecdedcd60c8cb796ebb82545094c4d124bafe0 100644
+--- a/src/SqlExecutionArea.cpp
++++ b/src/SqlExecutionArea.cpp
+@@ -7,6 +7,16 @@
+ #include "ExportDataDialog.h"
+ #include "FilterTableHeader.h"
+ 
++#include "QueryPlan.h"
++
++#include <QDialog>
++#include <QDialogButtonBox>
++#include <QLabel>
++#include <QPushButton>
++#include <QTreeWidget>
++#include <QVBoxLayout>
++#include <map>
++
+ #include <QInputDialog>
+ #include <QMessageBox>
+ #include <QShortcut>
+@@ -23,6 +33,10 @@ SqlExecutionArea::SqlExecutionArea(DBBrowserDB& _db, QWidget* parent) :
+     // Create UI
+     ui->setupUi(this);
+ 
++    auto* explain = new QPushButton(tr("Explain Query Plan"), this);
++    ui->verticalLayout->insertWidget(0, explain, 0, Qt::AlignLeft);
++    connect(explain, &QPushButton::clicked, this, &SqlExecutionArea::showQueryPlan);
++
+     // Create model
+     model = new SqliteTableModel(db, this);
+     ui->tableResult->setModel(model);
+@@ -72,6 +86,60 @@ SqlExecutionArea::~SqlExecutionArea()
+     delete ui;
+ }
+ 
++namespace
++{
++QTreeWidget* createPlanTree(const std::vector<queryplan::Step>& steps, QWidget* parent)
++{
++    auto* tree = new QTreeWidget(parent);
++    tree->setHeaderLabel(QObject::tr("Plan operation"));
++    std::map<int, QTreeWidgetItem*> nodes;
++    for(const auto& step : steps)
++        nodes[step.id] = new QTreeWidgetItem(QStringList{QString::fromStdString(step.detail)});
++    for(const auto& step : steps)
++    {
++        auto* item = nodes.at(step.id);
++        const auto parentNode = nodes.find(step.parentId);
++        if(parentNode == nodes.end() || parentNode->second == item)
++            tree->addTopLevelItem(item);
++        else
++            parentNode->second->addChild(item);
++    }
++    tree->expandAll();
++    return tree;
++}
++}
++
++void SqlExecutionArea::showQueryPlan()
++{
++    if(!db.isOpen())
++    {
++        QMessageBox::information(this, tr("Explain Query Plan"), tr("Open a database first."));
++        return;
++    }
++
++    const auto selected = getSelectedSql();
++    const auto query = selected.isEmpty() ? getSql().trimmed() : selected;
++    auto connection = db.get(tr("reading query plan"), true);
++    const auto plan = queryplan::inspect(connection.get(), query.toStdString());
++    connection.reset();
++
++    if(!plan.error.empty())
++    {
++        QMessageBox::warning(this, tr("Explain Query Plan"), QString::fromStdString(plan.error));
++        return;
++    }
++
++    QDialog dialog(this);
++    dialog.setWindowTitle(tr("Query Plan"));
++    dialog.resize(620, 390);
++    auto* layout = new QVBoxLayout(&dialog);
++    layout->addWidget(createPlanTree(plan.steps, &dialog));
++    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
++    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
++    layout->addWidget(buttons);
++    dialog.exec();
++}
++
+ QString SqlExecutionArea::getSql() const
+ {
+     return ui->editEditor->text();
+diff --git a/src/SqlExecutionArea.h b/src/SqlExecutionArea.h
+index da4f4f8f0c226c6f0a1dd9986b7c48a980a26846..46b3dae7e0eb625f5382d3c1a9ca1237b9d4e942 100644
+--- a/src/SqlExecutionArea.h
++++ b/src/SqlExecutionArea.h
+@@ -52,6 +52,7 @@ public slots:
+     void setFindFrameVisibility(bool show);
+ 
+ private slots:
++    void showQueryPlan();
+     void findPrevious();
+     void findNext();
+     void findLineEdit_textChanged(const QString& text);
+diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
+index c2ca8fec5c585577e9beed59b5c3a92c8c13c540..280e8fe5e33eeca1c229cc1436ef93977e669bce 100644
+--- a/src/tests/CMakeLists.txt
++++ b/src/tests/CMakeLists.txt
+@@ -73,3 +73,9 @@ set(TESTCACHE_HDR
+ add_executable(test-cache ${TESTCACHE_HDR} ${TESTCACHE_SRC})
+ target_link_libraries(test-cache Qt5::Test)
+ add_test(test-cache test-cache)
++
++# Read-only SQLite plan inspection
++find_package(SQLite3 REQUIRED)
++add_executable(test-query-plan ../QueryPlan.cpp TestQueryPlan.cpp)
++target_link_libraries(test-query-plan SQLite::SQLite3)
++add_test(test-query-plan test-query-plan)
+diff --git a/src/tests/TestQueryPlan.cpp b/src/tests/TestQueryPlan.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad9b7e7104f11cc630cee2231353f09e6eac80f1
+--- /dev/null
++++ b/src/tests/TestQueryPlan.cpp
+@@ -0,0 +1,46 @@
++#include "QueryPlan.h"
++#include <sqlite3.h>
++
++#include <algorithm>
++#include <cstdlib>
++#include <iostream>
++
++namespace
++{
++void expect(bool condition, const char* message)
++{
++    if(!condition)
++    {
++        std::cerr << message << '\n';
++        std::exit(EXIT_FAILURE);
++    }
++}
++
++void exec(sqlite3* db, const char* sql)
++{
++    expect(sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK, sqlite3_errmsg(db));
++}
++
++bool hasDetail(const queryplan::Result& data, const std::string& snippet)
++{
++    return std::any_of(data.steps.begin(), data.steps.end(),
++                       [&](const queryplan::Step& step) { return step.detail.find(snippet) != std::string::npos; });
++}
++}
++
++int main()
++{
++    sqlite3* db = nullptr;
++    expect(sqlite3_open(":memory:", &db) == SQLITE_OK, "Cannot open a test database.");
++    exec(db, "CREATE TABLE orders(id INTEGER PRIMARY KEY, lookup_code TEXT);");
++    const auto baseline = queryplan::inspect(db, "-- sample\nSELECT * FROM orders WHERE lookup_code = 'W-004';");
++    expect(baseline.error.empty() && hasDetail(baseline, "SCAN"), "Expected a table scan.");
++    exec(db, "CREATE INDEX idx_orders_lookup ON orders(lookup_code);");
++    const auto current = queryplan::inspect(db, "SELECT * FROM orders WHERE lookup_code = 'W-004'");
++    expect(current.error.empty() && hasDetail(current, "idx_orders_lookup"), "Expected the named index.");
++    expect(!queryplan::inspect(db, "SELECT 1; DELETE FROM orders;").error.empty(), "Reject a second statement.");
++    expect(!queryplan::inspect(db, "WITH c AS (SELECT 1) DELETE FROM orders").error.empty(), "Reject a write CTE.");
++    expect(!queryplan::inspect(db, "SELECT bad syntax here").error.empty(), "Report SQLite errors.");
++    sqlite3_close(db);
++    std::cout << "Query plan checks passed.\n";
++}

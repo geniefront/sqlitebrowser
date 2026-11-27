@@ -1,0 +1,146 @@
+diff --git a/src/QueryPlan.cpp b/src/QueryPlan.cpp
+index 4cb59f9bdb713cfc7fe4f143acbd634aa308c63a..e7acc4cac82ab5aacb07d26d1bf17278a927bd25 100644
+--- a/src/QueryPlan.cpp
++++ b/src/QueryPlan.cpp
+@@ -3,6 +3,7 @@
+ #include <sqlite3.h>
+ #include <cctype>
+ #include <memory>
++#include <sstream>
+ 
+ namespace
+ {
+@@ -71,3 +72,29 @@ queryplan::Result queryplan::inspect(sqlite3* db, const std::string& sql)
+         return {{}, sqlite3_errmsg(db)};
+     return result;
+ }
++
++std::string queryplan::comparison(const std::string& sql, const std::vector<Step>& baseline,
++                                  const std::vector<Step>& current)
++{
++    std::ostringstream report;
++    report << "# SQLite query plan comparison\n\n## Query\n\n";
++    std::istringstream statement(sql);
++    std::string line;
++    while(std::getline(statement, line))
++        report << "    " << line << "\n";
++
++    const auto writePlan = [&](const char* label, const std::vector<Step>& steps) {
++        report << "\n## " << label << "\n\n";
++        for(const auto& step : steps)
++        {
++            std::istringstream text(step.detail);
++            while(std::getline(text, line))
++                report << "    " << line << "\n";
++        }
++        if(steps.empty())
++            report << "No plan steps.\n";
++    };
++    writePlan("Pinned plan", baseline);
++    writePlan("Current plan", current);
++    return report.str();
++}
+diff --git a/src/QueryPlan.h b/src/QueryPlan.h
+index dd898127b029acbb01532273539fedcf2db8aef8..1a534660ba5fc2ca8b8b6d3c63f7446fc68908c6 100644
+--- a/src/QueryPlan.h
++++ b/src/QueryPlan.h
+@@ -22,6 +22,8 @@ struct Result
+ };
+ 
+ Result inspect(sqlite3* db, const std::string& sql);
++std::string comparison(const std::string& sql, const std::vector<Step>& baseline,
++                       const std::vector<Step>& current);
+ }
+ 
+ #endif
+diff --git a/src/SqlExecutionArea.cpp b/src/SqlExecutionArea.cpp
+index 35ecdedcd60c8cb796ebb82545094c4d124bafe0..2ac4108d0f8c380a13cacbdad52b45ee21921b51 100644
+--- a/src/SqlExecutionArea.cpp
++++ b/src/SqlExecutionArea.cpp
+@@ -9,6 +9,9 @@
+ 
+ #include "QueryPlan.h"
+ 
++#include <QApplication>
++#include <QClipboard>
++#include <QHBoxLayout>
+ #include <QDialog>
+ #include <QDialogButtonBox>
+ #include <QLabel>
+@@ -131,10 +134,37 @@ void SqlExecutionArea::showQueryPlan()
+ 
+     QDialog dialog(this);
+     dialog.setWindowTitle(tr("Query Plan"));
+-    dialog.resize(620, 390);
++    const auto database = db.currentFile();
++    const bool hasBaseline = !pinnedPlan.empty() && pinnedPlanDatabase == database && pinnedPlanQuery == query;
++    dialog.resize(hasBaseline ? 920 : 620, 390);
+     auto* layout = new QVBoxLayout(&dialog);
+-    layout->addWidget(createPlanTree(plan.steps, &dialog));
++    auto* columns = new QHBoxLayout();
++    layout->addLayout(columns);
++    const auto showColumn = [&](const QString& caption, const std::vector<queryplan::Step>& steps) {
++        auto* column = new QVBoxLayout();
++        column->addWidget(new QLabel(caption, &dialog));
++        column->addWidget(createPlanTree(steps, &dialog));
++        columns->addLayout(column);
++    };
++    if(hasBaseline)
++        showColumn(tr("Pinned plan"), pinnedPlan);
++    showColumn(tr("Current plan"), plan.steps);
++
+     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
++    auto* pin = buttons->addButton(tr("Pin plan"), QDialogButtonBox::ActionRole);
++    connect(pin, &QPushButton::clicked, &dialog, [&]() {
++        pinnedPlanDatabase = database;
++        pinnedPlanQuery = query;
++        pinnedPlan = plan.steps;
++        dialog.accept();
++    });
++    auto* copy = buttons->addButton(tr("Copy comparison"), QDialogButtonBox::ActionRole);
++    copy->setEnabled(hasBaseline);
++    connect(copy, &QPushButton::clicked, &dialog, [&]() {
++        const auto report = queryplan::comparison(query.toStdString(), pinnedPlan, plan.steps);
++        QApplication::clipboard()->setText(QString::fromStdString(report));
++        copy->setText(tr("Copied"));
++    });
+     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+     layout->addWidget(buttons);
+     dialog.exec();
+diff --git a/src/SqlExecutionArea.h b/src/SqlExecutionArea.h
+index 46b3dae7e0eb625f5382d3c1a9ca1237b9d4e942..e034e529608e2c9d54440f9bcf5595de384e4fac 100644
+--- a/src/SqlExecutionArea.h
++++ b/src/SqlExecutionArea.h
+@@ -3,6 +3,7 @@
+ 
+ #include <QWidget>
+ #include <QFileSystemWatcher>
++#include "QueryPlan.h"
+ 
+ class SqlTextEdit;
+ class SqliteTableModel;
+@@ -66,6 +67,9 @@ signals:
+ private:
+     void find(QString expr, bool forward);
+     DBBrowserDB& db;
++    QString pinnedPlanDatabase;
++    QString pinnedPlanQuery;
++    std::vector<queryplan::Step> pinnedPlan;
+     SqliteTableModel* model;
+     QString sqlFileName;
+     QFileSystemWatcher fileSystemWatch;
+diff --git a/src/tests/TestQueryPlan.cpp b/src/tests/TestQueryPlan.cpp
+index ad9b7e7104f11cc630cee2231353f09e6eac80f1..1a1e8b75e6f9626adec737cecbe571ed1d8df3de 100644
+--- a/src/tests/TestQueryPlan.cpp
++++ b/src/tests/TestQueryPlan.cpp
+@@ -41,6 +41,10 @@ int main()
+     expect(!queryplan::inspect(db, "SELECT 1; DELETE FROM orders;").error.empty(), "Reject a second statement.");
+     expect(!queryplan::inspect(db, "WITH c AS (SELECT 1) DELETE FROM orders").error.empty(), "Reject a write CTE.");
+     expect(!queryplan::inspect(db, "SELECT bad syntax here").error.empty(), "Report SQLite errors.");
++    const auto report = queryplan::comparison("SELECT * FROM orders", baseline.steps, current.steps);
++    expect(report.find("## Pinned plan") != std::string::npos, "Show the pinned section.");
++    expect(report.find("## Current plan") != std::string::npos, "Show the current section.");
++    expect(report.find("idx_orders_lookup") != std::string::npos, "Include the indexed plan.");
+     sqlite3_close(db);
+     std::cout << "Query plan checks passed.\n";
+ }

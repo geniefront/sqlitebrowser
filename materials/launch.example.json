@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug DB4S workshop",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-workshop/DB Browser for SQLite.app/Contents/MacOS/DB Browser for SQLite",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "${env:HOME}/Documents/GitHub/db4s-orders-demo.sqlite"
+      ]
+    }
+  ]
+}

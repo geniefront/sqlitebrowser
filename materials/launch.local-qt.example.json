@@ -1,0 +1,20 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug DB4S workshop · local Qt",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-workshop/DB Browser for SQLite.app/Contents/MacOS/DB Browser for SQLite",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "${env:HOME}/Documents/GitHub/db4s-orders-demo.sqlite"
+      ],
+      "env": {
+        "DYLD_FRAMEWORK_PATH": "/Users/workada/Documents/Codex/2026-11-20/ban/work/four-classic-workshops/runtime/brewprefix/opt/qt@5/lib",
+        "DYLD_LIBRARY_PATH": "/Users/workada/Documents/Codex/2026-11-20/ban/work/four-classic-workshops/runtime/brewprefix/lib",
+        "QT_PLUGIN_PATH": "/Users/workada/Documents/Codex/2026-11-20/ban/work/four-classic-workshops/runtime/brewprefix/opt/qt@5/plugins"
+      }
+    }
+  ]
+}
