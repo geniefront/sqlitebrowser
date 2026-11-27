@@ -184,6 +184,7 @@ target_sources(${PROJECT_NAME}
     src/Settings.cpp
     src/PreferencesDialog.cpp
     src/SqlExecutionArea.cpp
+    src/QueryPlan.cpp
     src/VacuumDialog.cpp
     src/sqlitedb.cpp
     src/sqlitetablemodel.cpp

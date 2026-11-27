@@ -52,6 +52,7 @@ public slots:
     void setFindFrameVisibility(bool show);
 
 private slots:
+    void showQueryPlan();
     void findPrevious();
     void findNext();
     void findLineEdit_textChanged(const QString& text);
